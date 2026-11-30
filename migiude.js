@@ -6314,6 +6314,12 @@ const PAGE = `<!DOCTYPE html>
   .cpMenuLine{display:flex;align-items:center;gap:6px;margin-top:3px;font-size:12px;color:#374151;flex-wrap:wrap;}
   .cpMColor{width:10px;height:10px;border-radius:3px;flex-shrink:0;border:1px solid rgba(0,0,0,.08);display:inline-block;}
   .cpLoc{color:#6b7280;font-size:11px;}
+  .cpIvBadge{font-size:10px;font-weight:700;border-radius:9999px;padding:0.5px 7px;border:1px solid;background:#fff;}
+  .cpIvBadge.iv-un{color:#b45309;border-color:#f59e0b;}
+  .cpIvBadge.iv-ok{color:#047857;border-color:#6ee7b7;}
+  .cpIvBadge.iv-none{color:#6b7280;border-color:#d1d5db;}
+  .cpIvLink{font-size:11px;margin-top:4px;line-height:1.5;word-break:break-all;}
+  .cpIvUrl{color:#0f766e;text-decoration:underline;}
   .cpCard.cpNext{background:#f0fdfa;border-color:#99f6e4;}
   .cpCard.cpNext .cpStripe{background:#0d9488;}
   .cpCardCancel{margin-left:auto;font-size:10.5px;padding:2px 8px;}
@@ -7103,19 +7109,6 @@ var custCache={}; var karteCache={}; // 会話ごとのコンテキスト/カル
 function kIsPC(){ return window.matchMedia("(min-width: 900px)").matches; }
 function copyText(s){ try{ navigator.clipboard.writeText(s); }catch(e){} }
 function cpCopy(btn,url){ copyText(url); if(btn){ var o=btn.textContent; btn.textContent="コピーしました"; setTimeout(function(){ try{btn.textContent=o;}catch(e){} },1500); } }
-// 未入力回答URLは押下時に1件だけ生成して取得（apptId → サーバー中継）
-async function copyUnans(btn,apptId){
-  if(!current||!apptId)return;
-  var o=btn?btn.textContent:"";
-  if(btn&&btn.disabled)return;if(btn){btn.disabled=true;btn.textContent="取得中…";}
-  try{
-    var r=await fetch("/api/customer-unanswered?id="+encodeURIComponent(current)+"&apptId="+encodeURIComponent(apptId));
-    var j=await r.json();
-    if(j&&j.ok&&j.url){ copyText(j.url); if(btn){ btn.textContent="コピーしました"; setTimeout(function(){ try{btn.textContent=o;}catch(e){} },1500); } }
-    else { if(btn) btn.textContent=o; uiAlert("URLを取得できませんでした"); }
-  }catch(e){ if(btn) btn.textContent=o; uiAlert("URLを取得できませんでした"); }
-  finally{if(btn)btn.disabled=false;}
-}
 // 描画直後の状態: その会話で全情報を開いていなければ最小表示
 function cpApplyState(el,id){
   var w=document.getElementById("cpFullWrap");
@@ -7123,11 +7116,91 @@ function cpApplyState(el,id){
   else { el.classList.add("cpIsCompact"); if(w) w.style.maxHeight="0px"; }
 }
 function cpGripHtml(){ return '<button type="button" data-cp="collapse" class="cpGrip" aria-controls="cpFullWrap"><span class="cpGripBar" aria-hidden="true"></span><span class="cpMuted">▲ 小さく戻す</span></button>'; }
+// ── 問診の回答状況（customer-context の questionnaires＝今後の予約のうち問診が submitted でないもの）──
+// ivStatus "none"（回答行なし＝問診の対象外メニュー・移行予約など）は「未発行」として区別し、自動では発行しない。
+// questionnaires が配列で返らない（古いうけつけるん等）ときは null＝状況不明として何も出さない。
+var unansUrlCache={}; var unansLoading={}; var unansQueue=[]; var unansActive=0;
+var UNANS_TTL_MS=5*60*1000; var UNANS_MAX_PARALLEL=2;
+function cpIvMap(j){
+  var qs=j&&j.questionnaires; if(!Array.isArray(qs)) return null;
+  var m={}; for(var i=0;i<qs.length;i++){ if(qs[i]&&qs[i].apptId!=null) m[String(qs[i].apptId)]=(qs[i].ivStatus==="none")?"none":"unanswered"; }
+  return m;
+}
+function cpIvBadge(b,iv){
+  if(!iv||!b||b.apptId==null) return "";
+  var k=iv[String(b.apptId)];
+  if(k==="unanswered") return ' <span class="cpIvBadge iv-un">📝 問診 未回答</span>';
+  if(k==="none") return ' <span class="cpIvBadge iv-none" data-iv-badge="'+esc(String(b.apptId))+'">📝 問診 未発行</span>';
+  return ' <span class="cpIvBadge iv-ok">📝 問診 回答済み</span>';
+}
+function cpIvSafeUrl(u){ return typeof u==="string" && (u.indexOf("https://")===0||u.indexOf("http://")===0) ? u : ""; }
+function cpIvCached(apptId){ var c=unansUrlCache[apptId]; if(c&&c.at&&Date.now()-c.at>UNANS_TTL_MS){ delete unansUrlCache[apptId]; return null; } return c||null; }
+function cpIvLinkInner(apptId,kind){
+  var c=cpIvCached(apptId); var url=c?cpIvSafeUrl(c.url):"";
+  if(url){
+    var miss=(c.missing&&c.missing.length)?'<span class="cpMuted">（未入力: '+esc(c.missing.join("・"))+'）</span> ':'';
+    return '<span class="cpMuted">回答用リンク</span>'+miss+' <a class="cpIvUrl" href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(url)+'</a> <button class="cpBtn" data-cp="copy" data-val="'+encodeURIComponent(url)+'">コピー</button>';
+  }
+  if(unansLoading[apptId]) return '<span class="cpMuted">回答用リンクを取得中…</span>';
+  if(c&&c.failed) return '<span class="cpMuted">回答用リンクを取得できませんでした</span> <button class="cpBtn" data-cp="ivfetch" data-val="'+encodeURIComponent(apptId)+'">再取得</button>';
+  if(kind==="none") return '<span class="cpMuted">問診の回答用リンクは未発行です（問診の無いメニューの可能性）</span> <button class="cpBtn" data-cp="ivfetch" data-val="'+encodeURIComponent(apptId)+'">回答用リンクを発行</button>';
+  return '<span class="cpMuted">回答用リンクを取得中…</span>';
+}
+function cpIvLinkHtml(b,iv){
+  if(!iv||!b||b.apptId==null) return "";
+  var apptId=String(b.apptId); var kind=iv[apptId]; if(!kind) return "";
+  return '<div class="cpIvLink" data-iv-appt="'+esc(apptId)+'" data-iv-kind="'+kind+'">'+cpIvLinkInner(apptId,kind)+'</div>';
+}
+function cpIvPaint(apptId){
+  var el=document.getElementById("custPanel"); if(!el) return;
+  var nodes=el.querySelectorAll(".cpIvLink");
+  var c=cpIvCached(apptId); var issued=!!(c&&cpIvSafeUrl(c.url));
+  for(var i=0;i<nodes.length;i++){
+    if(nodes[i].getAttribute("data-iv-appt")!==apptId) continue;
+    if(issued&&nodes[i].setAttribute) nodes[i].setAttribute("data-iv-kind","unanswered"); // 未発行→発行済み（未回答）
+    nodes[i].innerHTML=cpIvLinkInner(apptId,nodes[i].getAttribute("data-iv-kind"));
+  }
+  if(issued&&el.querySelectorAll){
+    var badges=el.querySelectorAll("[data-iv-badge]");
+    for(var k=0;k<badges.length;k++){ if(badges[k].getAttribute("data-iv-badge")===apptId){ badges[k].className="cpIvBadge iv-un"; badges[k].textContent="📝 問診 未回答"; } }
+  }
+}
+// 全情報を開いている時だけ、未回答（行あり）の予約の回答用リンクを取りに行く。最小表示のままでは取らない。
+function cpIvLoadLinks(id){
+  if(cpExpandedFor!==id) return;
+  var el=document.getElementById("custPanel"); if(!el) return;
+  var nodes=el.querySelectorAll(".cpIvLink"); var seen={};
+  for(var i=0;i<nodes.length;i++){
+    var apptId=nodes[i].getAttribute("data-iv-appt")||"";
+    if(!apptId||seen[apptId]||nodes[i].getAttribute("data-iv-kind")!=="unanswered") continue; seen[apptId]=true;
+    var c=cpIvCached(apptId); if(c||unansLoading[apptId]) continue;
+    cpIvFetch(id,apptId);
+  }
+}
+// 同時実行は UNANS_MAX_PARALLEL 件まで（残りは順番待ち）
+function cpIvFetch(id,apptId){
+  if(!id||!apptId||unansLoading[apptId]) return;
+  unansLoading[apptId]=true; delete unansUrlCache[apptId]; cpIvPaint(apptId);
+  unansQueue.push({id:id,apptId:apptId}); cpIvPump();
+}
+function cpIvPump(){
+  while(unansActive<UNANS_MAX_PARALLEL&&unansQueue.length){
+    var job=unansQueue.shift(); unansActive++;
+    (function(job){
+      var opt=(typeof AbortSignal!=="undefined"&&AbortSignal.timeout)?{signal:AbortSignal.timeout(10000)}:undefined; // 応答が無くても順番待ちを止めない
+      fetch("/api/customer-unanswered?id="+encodeURIComponent(job.id)+"&apptId="+encodeURIComponent(job.apptId),opt)
+        .then(function(r){ return r.json(); })
+        .then(function(j){ unansUrlCache[job.apptId]=(j&&j.ok&&cpIvSafeUrl(j.url))?{url:j.url,missing:Array.isArray(j.missing)?j.missing:[],at:Date.now()}:{failed:true}; })
+        .catch(function(){ unansUrlCache[job.apptId]={failed:true}; })
+        .then(function(){ delete unansLoading[job.apptId]; unansActive--; cpIvPaint(job.apptId); cpIvPump(); });
+    })(job);
+  }
+}
 function renderCustomer(id,j){
   if(current!==id)return; // 会話を切り替えていたら古い結果で描画しない
   var el=document.getElementById("custPanel"); if(!el)return;
   if(!j){ el.innerHTML=""; return; }
-  if(j.found){ el.innerHTML=custFoundHtml(j); cpApplyState(el,id); custPid=(j.patient&&j.patient.id!=null)?j.patient.id:null; el.setAttribute("data-pid", custPid!=null?encodeURIComponent(String(custPid)):""); cpKarteHeaderLoad(id); }
+  if(j.found){ el.innerHTML=custFoundHtml(j); cpApplyState(el,id); custPid=(j.patient&&j.patient.id!=null)?j.patient.id:null; el.setAttribute("data-pid", custPid!=null?encodeURIComponent(String(custPid)):""); cpKarteHeaderLoad(id); cpIvLoadLinks(id); }
   else { el.classList.remove("cpIsCompact"); el.innerHTML=custUnlinkedHtml(id); custPid=null; }
   el.onclick=cpPanelClick; // data-cp ボタンをイベント委譲で処理
 }
@@ -7211,6 +7284,7 @@ function cpExpand(){
     el.classList.remove("cpIsCompact"); cpExpandedFor=current;
     var c=el.querySelector(".cpCToggle"); if(c) c.setAttribute("aria-expanded","true");
     if(w){ w.scrollTop=0; w.style.maxHeight="0px"; void w.offsetHeight; w.style.maxHeight=cpFullMax()+"px"; }
+    cpIvLoadLinks(current);
   }
 }
 function cpShowPanel(){ // 読み込み中・未連携の表示用（隠していた場合だけ元に戻す）
@@ -7254,7 +7328,7 @@ function cpBadgeHtml(b){
 }
 // メニュー色はDB由来だが、style挿入なのでCSS色として妥当な形式のみ通す
 function cpSafeColor(c){ return (typeof c==="string" && /^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{2,20}|rgba?\([0-9.,\s%]+\))$/.test(c)) ? c : ""; }
-function cpApptCardHtml(b,kind){
+function cpApptCardHtml(b,kind,iv){
   var ttl = kind==="next" ? "📅 次回のご予約" : "🕘 最終来院";
   if(!b){
     return '<div class="cpCard"><span class="cpStripe" style="background:#d1d5db;"></span>'+
@@ -7268,9 +7342,9 @@ function cpApptCardHtml(b,kind){
   var loc = b.location ? ' <span class="cpLoc">🏥 '+esc(b.location)+'</span>' : '';
   var cbtn = (kind==="next"&&b.apptId) ? '<button class="cpBtn cpCancel cpCardCancel" data-cp="cancel" data-val="'+encodeURIComponent(String(b.apptId))+'">キャンセル</button>' : '';
   return '<div class="cpCard'+(kind==="next"?" cpNext":"")+'"><span class="cpStripe"></span>'+
-    '<div class="cpTtl">'+ttl+' '+cpBadgeHtml(b)+cbtn+'</div>'+
+    '<div class="cpTtl">'+ttl+' '+cpBadgeHtml(b)+(kind==="next"?cpIvBadge(b,iv):'')+cbtn+'</div>'+
     '<div class="cpWhen">'+esc(when)+'</div>'+
-    '<div class="cpMenuLine">'+chip+esc(b.menu||"")+loc+'</div></div>';
+    '<div class="cpMenuLine">'+chip+esc(b.menu||"")+loc+'</div>'+(kind==="next"?cpIvLinkHtml(b,iv):'')+'</div>';
 }
 function custFoundHtml(j){ return cpCompactHtml(j)+'<div class="cpFullWrap" id="cpFullWrap">'+custFullHtml(j)+'</div>'; }
 function cpLastVisit(past){ for(var li=0;li<(past||[]).length;li++){ var lk=past[li].statusKey||""; if(lk!=="cancelled"&&lk!=="no_show") return past[li]; } return null; }
@@ -7280,11 +7354,13 @@ function cpCompactHtml(j){
   var p=(j&&j.patient)||{}; var bk=(j&&j.bookings)||{};
   var next=((bk.upcoming)||[])[0]||null; var last=cpLastVisit(bk.past);
   var lastJp=last?cpJpDate(last.date):null;
+  var ivm=cpIvMap(j);
+  var nextIv=(next&&ivm&&ivm[String(next.apptId)]==="unanswered")?'<span class="cpCItem"><span class="cpIvBadge iv-un">📝 問診未回答</span></span>':'';
   var nextTxt=next?('<b>'+esc(cpShortWhen(next))+'</b>'+(next.menu?' <span class="cpMuted">'+esc(next.menu)+'</span>':'')):'<span class="cpMuted">なし</span>';
   var lastTxt=last?('<b>'+esc((lastJp&&lastJp.t)?lastJp.d:(last.dateJp||last.date||""))+'</b>'):'<span class="cpMuted">なし</span>';
   return '<div class="cpCompact" data-cp="expand">'+
     '<span class="cpCName">👤 '+esc(p.name||"顧客")+'</span>'+
-    '<span class="cpCItems"><span class="cpCItem"><span class="cpCLbl">次回</span>'+nextTxt+'</span><span class="cpCItem"><span class="cpCLbl">前回来院</span>'+lastTxt+'</span></span>'+
+    '<span class="cpCItems"><span class="cpCItem"><span class="cpCLbl">次回</span>'+nextTxt+'</span><span class="cpCItem"><span class="cpCLbl">前回来院</span>'+lastTxt+'</span>'+nextIv+'</span>'+
     '<button type="button" class="cpCToggle" data-cp="expand" aria-expanded="false" aria-controls="cpFullWrap">▼ 詳しく</button></div>';
 }
 function custFullHtml(j){
@@ -7298,16 +7374,17 @@ function custFullHtml(j){
   if(vc) h+='<div class="cpRow"><span class="cpMuted">来院:</span> 通算'+esc(vc)+'回</div>';
   // ── 次回のご予約・最終来院カード（うけつけるんカレンダー同等の見た目） ──
   var up=(bk.upcoming)||[];
+  var iv=cpIvMap(j);
   var lastB=null;
   for(var li=0;li<past.length;li++){ var lk=past[li].statusKey||""; if(lk!=="cancelled"&&lk!=="no_show"){ lastB=past[li]; break; } }
-  h+='<div class="cpCards">'+cpApptCardHtml(up[0]||null,"next")+cpApptCardHtml(lastB,"last")+'</div>';
+  h+='<div class="cpCards">'+cpApptCardHtml(up[0]||null,"next",iv)+cpApptCardHtml(lastB,"last",null)+'</div>';
   // 2件目以降のご予約（キャンセル操作つき）
   if(up.length>1){
     h+='<div class="cpRow" style="margin-top:4px;"><span class="cpMuted">他のご予約:</span></div>';
     h+=up.slice(1,6).map(function(b){
-      var lbl=esc(((b.dateJp||b.date||"")+" "+(b.menu||"")).trim())+' '+cpBadgeHtml(b);
+      var lbl=esc(((b.dateJp||b.date||"")+" "+(b.menu||"")).trim())+' '+cpBadgeHtml(b)+cpIvBadge(b,iv);
       var cbtn=b.apptId?'<button class="cpBtn cpCancel" data-cp="cancel" data-val="'+encodeURIComponent(String(b.apptId))+'">キャンセル</button>':'';
-      return '<div class="cpRow" style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><span>'+lbl+'</span>'+cbtn+'</div>';
+      return '<div class="cpRow"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><span>'+lbl+'</span>'+cbtn+'</div>'+cpIvLinkHtml(b,iv)+'</div>';
     }).join("");
     if(up.length>6) h+='<div class="cpRow"><span class="cpMuted">他'+(up.length-6)+'件</span></div>';
   }
@@ -7317,17 +7394,7 @@ function custFullHtml(j){
     var tk=p.tickets.map(function(t){ return esc(t.name)+"×"+esc(String(t.remaining)); }).join("／");
     h+='<div class="cpRow" style="margin-top:4px;"><span class="cpMuted">回数券:</span> '+tk+'</div>';
   }
-  var qs=(j&&j.questionnaires)||[];
-  if(qs.length){
-    var rows=qs.map(function(q){
-      var label=esc((q.date||"")+" "+(q.menu||""));
-      var st=q.ivStatus?(' <span class="cpMuted">問診: '+esc(q.ivStatus||"")+'</span>'):'';
-      // customer-context は unansweredUrl を返さなくなったため、押下時に1件だけ生成する
-      var btn=q.apptId?(' <button class="cpBtn" data-cp="copyunans" data-val="'+encodeURIComponent(String(q.apptId))+'">未入力回答URLをコピー</button>'):'';
-      return '<div class="cpRow">'+label+st+btn+'</div>';
-    }).join("");
-    h+=rows;
-  }
+  // 問診の回答状況と未回答の回答用リンクは、上の予約カード・他のご予約の行に出す（cpIvBadge / cpIvLinkHtml）
   var links=(j&&j.links)||{};
   var btns='<div class="cpBtnRow">';
   btns+='<button class="cpBtn cpKarte" data-cp="karte">🗂 カルテクイック</button>';
@@ -7534,7 +7601,7 @@ function cpPanelClick(e){
   var b=e.target&&e.target.closest?e.target.closest("[data-cp]"):null; if(!b)return;
   var act=b.getAttribute("data-cp"); var val=decodeURIComponent(b.getAttribute("data-val")||"");
   if(act==="copy") cpCopy(b,val);
-  else if(act==="copyunans") copyUnans(b,val);
+  else if(act==="ivfetch"){ if(current) cpIvFetch(current,val); }
   else if(act==="open") cpOpen(val);
   else if(act==="link") doLink(val,b);
   else if(act==="cancel") doApptCancel(val,b);
