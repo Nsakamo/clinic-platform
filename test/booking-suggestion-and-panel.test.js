@@ -40,6 +40,45 @@ test("テスト：連携済み患者の情報は最初に最小表示（次回�
   assert.match(none.slice(0, none.indexOf("cpFullWrap")), /次回<\/span><span class="cpMuted">なし/);
 });
 
+test("テスト：今後の予約ごとに問診の回答済み・未回答を出し、未回答の予約には回答用リンクの枠を出す", () => {
+  const ctx = { esc };
+  vm.createContext(ctx);
+  vm.runInContext(slice("function cpJpDate(", "function cpBadgeHtml("), ctx);
+  vm.runInContext(slice("function cpBadgeHtml(", "function karteLoadingCard("), ctx);
+  vm.runInContext(slice("function cpGripHtml(", "function renderCustomer("), ctx);
+  const data = {
+    patient: { name: "テスト 花子" },
+    bookings: {
+      upcoming: [
+        { date: "2026-12-12 14:00", menu: "テスト照射", statusKey: "booked", apptId: "a1" },
+        { date: "2026-12-20 10:00", menu: "テスト照射2", statusKey: "booked", apptId: "a2" },
+      ],
+      past: [],
+    },
+    questionnaires: [{ apptId: "a1", ivStatus: "draft" }],
+  };
+  const html = ctx.custFoundHtml(data);
+  const compact = html.slice(0, html.indexOf('<div class="cpFullWrap"'));
+  assert.match(compact, /問診未回答/);
+  const full = html.slice(html.indexOf('<div class="cpFullWrap"'));
+  assert.match(full, /📝 問診 未回答/);
+  assert.match(full, /📝 問診 回答済み/);
+  assert.match(full, /data-iv-appt="a1"/);
+  assert.doesNotMatch(full, /data-iv-appt="a2"/); // 回答済みにはリンクを出さない
+  assert.doesNotMatch(full, /問診: draft/); // 内部の状態名は出さない
+  // 取得できたリンクはURLとコピーを出す。http(s)以外は出さない
+  ctx.unansUrlCache.a1 = { url: "https://example.test/q/tok", missing: ["問診"] };
+  assert.match(ctx.cpIvLinkInner("a1"), /href="https:\/\/example\.test\/q\/tok"/);
+  assert.match(ctx.cpIvLinkInner("a1"), /data-cp="copy"/);
+  ctx.unansUrlCache.a1 = { url: "javascript:alert(1)" };
+  assert.doesNotMatch(ctx.cpIvLinkInner("a1"), /href=/);
+  ctx.unansUrlCache.a1 = { failed: true };
+  assert.match(ctx.cpIvLinkInner("a1"), /data-cp="ivretry"/);
+  // questionnaires が無い（状況不明）ときは回答状況を出さない
+  const unknown = ctx.custFoundHtml({ ...data, questionnaires: undefined });
+  assert.doesNotMatch(unknown, /問診/);
+});
+
 function panelDom() {
   const classes = new Set();
   const wrap = { style: {}, scrollTop: 30, scrollHeight: 400, clientHeight: 200, offsetHeight: 260 };
