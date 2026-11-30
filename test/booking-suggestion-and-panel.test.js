@@ -121,6 +121,25 @@ test("テスト：回答用リンクは全情報を開いている時だけ、�
   assert.equal(calls.length, 4);
 });
 
+test("テスト：未発行の予約で回答用リンクを発行できたら、その予約のバッジを「未回答」に描き替える", async () => {
+  const node = { attrs: { "data-iv-appt": "a3", "data-iv-kind": "none" }, innerHTML: "", getAttribute(k) { return this.attrs[k]; }, setAttribute(k, v) { this.attrs[k] = v; } };
+  const badge = { className: "cpIvBadge iv-none", textContent: "📝 問診 未発行", getAttribute: () => "a3" };
+  const panel = { querySelectorAll: sel => (sel === ".cpIvLink" ? [node] : [badge]) };
+  const ctx = {
+    esc, Date, encodeURIComponent, Array, current: "conv1",
+    document: { getElementById: id => (id === "custPanel" ? panel : null) },
+    fetch: () => Promise.resolve({ json: () => ({ ok: true, url: "https://example.test/q/new", missing: ["問診"] }) }),
+  };
+  vm.createContext(ctx);
+  vm.runInContext(slice("// ── 問診の回答状況", "function renderCustomer("), ctx);
+  ctx.cpIvFetch("conv1", "a3");
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(node.attrs["data-iv-kind"], "unanswered");
+  assert.match(node.innerHTML, /example\.test\/q\/new/);
+  assert.equal(badge.className, "cpIvBadge iv-un");
+  assert.equal(badge.textContent, "📝 問診 未回答");
+});
+
 function panelDom() {
   const classes = new Set();
   const wrap = { style: {}, scrollTop: 30, scrollHeight: 400, clientHeight: 200, offsetHeight: 260 };

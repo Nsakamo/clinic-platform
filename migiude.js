@@ -7130,7 +7130,7 @@ function cpIvBadge(b,iv){
   if(!iv||!b||b.apptId==null) return "";
   var k=iv[String(b.apptId)];
   if(k==="unanswered") return ' <span class="cpIvBadge iv-un">📝 問診 未回答</span>';
-  if(k==="none") return ' <span class="cpIvBadge iv-none">📝 問診 未発行</span>';
+  if(k==="none") return ' <span class="cpIvBadge iv-none" data-iv-badge="'+esc(String(b.apptId))+'">📝 問診 未発行</span>';
   return ' <span class="cpIvBadge iv-ok">📝 問診 回答済み</span>';
 }
 function cpIvSafeUrl(u){ return typeof u==="string" && (u.indexOf("https://")===0||u.indexOf("http://")===0) ? u : ""; }
@@ -7154,7 +7154,16 @@ function cpIvLinkHtml(b,iv){
 function cpIvPaint(apptId){
   var el=document.getElementById("custPanel"); if(!el) return;
   var nodes=el.querySelectorAll(".cpIvLink");
-  for(var i=0;i<nodes.length;i++){ if(nodes[i].getAttribute("data-iv-appt")===apptId) nodes[i].innerHTML=cpIvLinkInner(apptId,nodes[i].getAttribute("data-iv-kind")); }
+  var c=cpIvCached(apptId); var issued=!!(c&&cpIvSafeUrl(c.url));
+  for(var i=0;i<nodes.length;i++){
+    if(nodes[i].getAttribute("data-iv-appt")!==apptId) continue;
+    if(issued&&nodes[i].setAttribute) nodes[i].setAttribute("data-iv-kind","unanswered"); // 未発行→発行済み（未回答）
+    nodes[i].innerHTML=cpIvLinkInner(apptId,nodes[i].getAttribute("data-iv-kind"));
+  }
+  if(issued&&el.querySelectorAll){
+    var badges=el.querySelectorAll("[data-iv-badge]");
+    for(var k=0;k<badges.length;k++){ if(badges[k].getAttribute("data-iv-badge")===apptId){ badges[k].className="cpIvBadge iv-un"; badges[k].textContent="📝 問診 未回答"; } }
+  }
 }
 // 全情報を開いている時だけ、未回答（行あり）の予約の回答用リンクを取りに行く。最小表示のままでは取らない。
 function cpIvLoadLinks(id){
@@ -7178,7 +7187,8 @@ function cpIvPump(){
   while(unansActive<UNANS_MAX_PARALLEL&&unansQueue.length){
     var job=unansQueue.shift(); unansActive++;
     (function(job){
-      fetch("/api/customer-unanswered?id="+encodeURIComponent(job.id)+"&apptId="+encodeURIComponent(job.apptId))
+      var opt=(typeof AbortSignal!=="undefined"&&AbortSignal.timeout)?{signal:AbortSignal.timeout(10000)}:undefined; // 応答が無くても順番待ちを止めない
+      fetch("/api/customer-unanswered?id="+encodeURIComponent(job.id)+"&apptId="+encodeURIComponent(job.apptId),opt)
         .then(function(r){ return r.json(); })
         .then(function(j){ unansUrlCache[job.apptId]=(j&&j.ok&&cpIvSafeUrl(j.url))?{url:j.url,missing:Array.isArray(j.missing)?j.missing:[],at:Date.now()}:{failed:true}; })
         .catch(function(){ unansUrlCache[job.apptId]={failed:true}; })
