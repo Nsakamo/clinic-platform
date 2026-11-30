@@ -40,8 +40,8 @@ test("テスト：連携済み患者の情報は最初に最小表示（次回�
   assert.match(none.slice(0, none.indexOf("cpFullWrap")), /次回<\/span><span class="cpMuted">なし/);
 });
 
-test("テスト：今後の予約ごとに問診の回答済み・未回答を出し、未回答の予約には回答用リンクの枠を出す", () => {
-  const ctx = { esc };
+test("テスト：今後の予約ごとに問診の回答済み・未回答・未発行を出し、未回答の予約には回答用リンクの枠を出す", () => {
+  const ctx = { esc, Date };
   vm.createContext(ctx);
   vm.runInContext(slice("function cpJpDate(", "function cpBadgeHtml("), ctx);
   vm.runInContext(slice("function cpBadgeHtml(", "function karteLoadingCard("), ctx);
@@ -52,10 +52,11 @@ test("テスト：今後の予約ごとに問診の回答済み・未回答を�
       upcoming: [
         { date: "2026-12-12 14:00", menu: "テスト照射", statusKey: "booked", apptId: "a1" },
         { date: "2026-12-20 10:00", menu: "テスト照射2", statusKey: "booked", apptId: "a2" },
+        { date: "2026-12-27 10:00", menu: "テスト検診", statusKey: "booked", apptId: "a3" },
       ],
       past: [],
     },
-    questionnaires: [{ apptId: "a1", ivStatus: "draft" }],
+    questionnaires: [{ apptId: "a1", ivStatus: "draft" }, { apptId: "a3", ivStatus: "none" }],
   };
   const html = ctx.custFoundHtml(data);
   const compact = html.slice(0, html.indexOf('<div class="cpFullWrap"'));
@@ -63,20 +64,61 @@ test("テスト：今後の予約ごとに問診の回答済み・未回答を�
   const full = html.slice(html.indexOf('<div class="cpFullWrap"'));
   assert.match(full, /📝 問診 未回答/);
   assert.match(full, /📝 問診 回答済み/);
-  assert.match(full, /data-iv-appt="a1"/);
-  assert.doesNotMatch(full, /data-iv-appt="a2"/); // 回答済みにはリンクを出さない
+  assert.match(full, /📝 問診 未発行/);
+  assert.match(full, /data-iv-appt="a1" data-iv-kind="unanswered"/);
+  assert.doesNotMatch(full, /data-iv-appt="a2"/); // 回答済みにはリンク枠を出さない
+  assert.match(full, /data-iv-appt="a3" data-iv-kind="none">[^]*data-cp="ivfetch"[^]*回答用リンクを発行/); // 未発行は押した時だけ発行
   assert.doesNotMatch(full, /問診: draft/); // 内部の状態名は出さない
+  // 次回が未発行（問診の無いメニュー等）なら最小表示に「未回答」を出さない
+  const noneNext = ctx.custFoundHtml({ ...data, questionnaires: [{ apptId: "a1", ivStatus: "none" }] });
+  assert.doesNotMatch(noneNext.slice(0, noneNext.indexOf("cpFullWrap")), /問診/);
   // 取得できたリンクはURLとコピーを出す。http(s)以外は出さない
-  ctx.unansUrlCache.a1 = { url: "https://example.test/q/tok", missing: ["問診"] };
-  assert.match(ctx.cpIvLinkInner("a1"), /href="https:\/\/example\.test\/q\/tok"/);
-  assert.match(ctx.cpIvLinkInner("a1"), /data-cp="copy"/);
-  ctx.unansUrlCache.a1 = { url: "javascript:alert(1)" };
-  assert.doesNotMatch(ctx.cpIvLinkInner("a1"), /href=/);
+  ctx.unansUrlCache.a1 = { url: "https://example.test/q/tok", missing: ["問診"], at: Date.now() };
+  assert.match(ctx.cpIvLinkInner("a1", "unanswered"), /href="https:\/\/example\.test\/q\/tok"/);
+  assert.match(ctx.cpIvLinkInner("a1", "unanswered"), /data-cp="copy"/);
+  ctx.unansUrlCache.a1 = { url: "https://example.test/q/old", at: Date.now() - 6 * 60 * 1000 };
+  assert.doesNotMatch(ctx.cpIvLinkInner("a1", "unanswered"), /q\/old/); // 5分で取り直す
+  ctx.unansUrlCache.a1 = { url: "javascript:alert(1)", at: Date.now() };
+  assert.doesNotMatch(ctx.cpIvLinkInner("a1", "unanswered"), /href=/);
   ctx.unansUrlCache.a1 = { failed: true };
-  assert.match(ctx.cpIvLinkInner("a1"), /data-cp="ivretry"/);
+  assert.match(ctx.cpIvLinkInner("a1", "unanswered"), /data-cp="ivfetch"/);
   // questionnaires が無い（状況不明）ときは回答状況を出さない
   const unknown = ctx.custFoundHtml({ ...data, questionnaires: undefined });
   assert.doesNotMatch(unknown, /問診/);
+});
+
+test("テスト：回答用リンクは全情報を開いている時だけ、未回答の予約だけ、同時2件までで取りに行く", async () => {
+  const calls = []; const resolvers = [];
+  const nodes = ["a1", "a2", "a3", "a1"].map((id, i) => ({ attrs: { "data-iv-appt": id, "data-iv-kind": i === 2 ? "none" : "unanswered" }, innerHTML: "", getAttribute(k) { return this.attrs[k]; } }));
+  nodes.push({ attrs: { "data-iv-appt": "a4", "data-iv-kind": "unanswered" }, innerHTML: "", getAttribute(k) { return this.attrs[k]; } });
+  nodes.push({ attrs: { "data-iv-appt": "a5", "data-iv-kind": "unanswered" }, innerHTML: "", getAttribute(k) { return this.attrs[k]; } });
+  const panel = { querySelectorAll: () => nodes };
+  const ctx = {
+    esc, Date, encodeURIComponent, Array, current: "conv1", cpExpandedFor: null,
+    document: { getElementById: id => (id === "custPanel" ? panel : null) },
+    fetch: url => { calls.push(url); return new Promise(res => resolvers.push(() => res({ json: () => ({ ok: true, url: "https://example.test/q/t", missing: [] }) }))); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(slice("// ── 問診の回答状況", "function renderCustomer("), ctx);
+  vm.runInContext("var cpExpandedFor=null;", ctx);
+  ctx.cpIvLoadLinks("conv1");
+  assert.equal(calls.length, 0); // 最小表示のままでは取らない
+  vm.runInContext('cpExpandedFor="conv1";', ctx);
+  ctx.cpIvLoadLinks("conv1");
+  assert.equal(calls.length, 2); // 同時2件まで（a1・a2）。未発行のa3と重複のa1は取らない
+  assert.ok(calls.every(u => !u.includes("apptId=a3")));
+  assert.match(nodes[3].innerHTML, /取得中/);
+  ctx.cpIvLoadLinks("conv1"); // 取得中の再呼び出しで重複しない
+  assert.equal(calls.length, 2);
+  resolvers.shift()();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(calls.length, 3); // 1件終われば順番待ちが進む
+  assert.match(nodes[0].innerHTML, /example\.test\/q\/t/);
+  assert.match(nodes[3].innerHTML, /example\.test\/q\/t/); // 同じ予約の枠はすべて描き替える
+  vm.runInContext('current="conv2";', ctx);
+  while (resolvers.length) { resolvers.shift()(); await new Promise(r => setTimeout(r, 10)); }
+  assert.match(nodes[5].innerHTML, /example\.test\/q\/t/); // 会話を切り替えても今の画面の同じ予約は更新
+  assert.equal(calls.length, 4);
 });
 
 function panelDom() {
@@ -95,7 +137,8 @@ function panelDom() {
 
 test("テスト：▼で全情報へ、▲・上スワイプで最小表示へ戻す（同じ会話の再描画では開いたまま）", () => {
   const dom = panelDom();
-  const ctx = { document: dom.document, window: { innerHeight: 800 }, current: "conv1", Math };
+  const ivLoads = [];
+  const ctx = { document: dom.document, window: { innerHeight: 800 }, current: "conv1", Math, cpIvLoadLinks: id => ivLoads.push(id) };
   vm.createContext(ctx);
   vm.runInContext(slice("var cpExpandedFor=null;", "function cpBindTouch("), ctx);
   vm.runInContext(slice("function cpApplyState(", "function cpGripHtml("), ctx);
@@ -103,6 +146,7 @@ test("テスト：▼で全情報へ、▲・上スワイプで最小表示へ�
   assert.ok(dom.classes.has("cpIsCompact"));
   assert.equal(dom.wrap.style.maxHeight, "0px");
   ctx.cpExpand();
+  assert.deepEqual(ivLoads, ["conv1"]); // 全情報を開いた時に問診の回答用リンクを取りに行く
   assert.ok(!dom.classes.has("cpIsCompact"));
   assert.equal(dom.wrap.style.maxHeight, "480px"); // 画面の6割まで。超える分は中でスクロール
   assert.equal(dom.wrap.scrollTop, 0);
