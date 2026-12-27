@@ -56,6 +56,12 @@ test("段階が上がった時だけ1回知らせ、月替わり・上限変更�
   const blind = lib.nextQuotaNotice(null, { limit: null, used: null, blocked: true }, now);
   assert.equal(blind.notify, true);
   assert.equal(lib.nextQuotaNotice(blind.record, { limit: 7000, used: 7000, blocked: true }, now + 1000).notify, false);
+  // 止まり続けている間に見送った知らせは、6時間後に1回だけ出す
+  const held = lib.nextQuotaNotice(Object.assign({}, reached.record, { level: 0 }), { limit: 7000, used: 7000, blocked: true }, now + 3600000);
+  assert.equal(held.notify, false); assert.equal(held.record.level, 0);
+  const later = lib.nextQuotaNotice(held.record, { limit: 7000, used: 7000, blocked: true }, now + 7 * 3600000);
+  assert.equal(later.notify, true);
+  assert.equal(lib.nextQuotaNotice(later.record, { limit: 7000, used: 7000, blocked: true }, now + 20 * 3600000).notify, false);
   // 一時的に断られて再開した直後の繰り返しは6時間あける
   const resumed = lib.nextQuotaNotice(reached.record, { limit: 7000, used: 3000, resumed: true }, now + 1000);
   assert.ok(resumed.record.level < 3);
@@ -67,6 +73,8 @@ test("知らせの文に通数・見込み日・対応を入れる", () => {
   const now = at("2026-12-14T00:00:00");
   assert.match(lib.lineQuotaMessage({ limit: 7000, used: 3500 }, now), /3,500／7,000通.*12月27日ごろ/);
   assert.match(lib.lineQuotaMessage({ limit: null, used: null, blocked: true }, now), /上限に達し、患者様へLINEを送れません。LINE公式/);
+  const reserved = lib.lineQuotaMessage({ limit: 7000, used: 3000, blocked: true }, now);
+  assert.match(reserved, /3,000／7,000通.*一時的に止まっている可能性/); assert.doesNotMatch(reserved, /翌月/);
   assert.equal(lib.lineQuotaMessage({ limit: 30000, used: 3500 }, now), "");
 });
 
@@ -88,7 +96,7 @@ function harness(startAt) {
       calls.push(url);
       if (url.endsWith("/push")) return new Response(line.push[1], { status: line.push[0] });
       if (line.quotaDown) return new Response("{}", { status: 500 });
-      return new Response(JSON.stringify(url.endsWith("/consumption") ? { totalUsage: line.used } : { type: "limited", value: line.limit }), { status: 200 });
+      return new Response(JSON.stringify(url.endsWith("/consumption") ? { totalUsage: line.used } : line.limit == null ? { type: "none" } : { type: "limited", value: line.limit }), { status: 200 });
     },
   }));
   vm.runInContext(source.slice(start, end), context);
@@ -126,6 +134,42 @@ test("上限を上げる・送れる・月が替わる、のどれでも警告�
   month.line.quotaDown = true; month.forward(2 * 3600000); await month.refresh();
   assert.equal(month.view().level, 0); assert.equal(month.view().used, null, "先月の通数を今月の分として出さない");
   assert.equal(month.alerts.length, 1);
+});
+
+test("上限を上げた直後に1通送れたら、定期確認を待たずに警告が消える", async () => {
+  const h = harness(at("2026-12-26T16:26:00"));
+  h.line.used = 5000; h.line.push = [429, MONTHLY]; await h.push(); assert.equal(h.view().level, 3);
+  h.line.limit = 30000; h.line.push = [200, "{}"]; h.forward(10 * 60000); await h.push();
+  assert.equal(h.view().level, 0); assert.equal(h.view().limit, 30000);
+  // 通数を取り直せなくても「送れません」は残さない
+  const down = harness(at("2026-12-26T16:26:00"));
+  down.line.used = 5000; down.line.push = [429, MONTHLY]; await down.push();
+  down.line.quotaDown = true; down.line.push = [200, "{}"]; down.forward(10 * 60000); await down.push();
+  assert.equal(down.view().level, 0);
+  // 再起動後（断られた印が無く、通数だけで到達と判定）でも同じ
+  const restarted = harness(at("2026-12-26T16:26:00"));
+  restarted.line.used = 5000; await restarted.refresh(); assert.equal(restarted.view().level, 3);
+  restarted.line.limit = 30000; restarted.forward(10 * 60000); await restarted.push();
+  assert.equal(restarted.view().level, 0);
+});
+
+test("再開後にまた止まり続けたら知らせが抜けず、上限なしへの変更でも警告が消える", async () => {
+  const h = harness(at("2026-12-10T10:00:00"));
+  h.line.push = [429, MONTHLY]; await h.push(); assert.equal(h.alerts.length, 1);
+  h.line.push = [200, "{}"]; h.forward(30 * 60000); await h.push();
+  h.line.used = 5000; h.line.push = [429, MONTHLY]; h.forward(60 * 60000); await h.push(); assert.equal(h.alerts.length, 1);
+  for (let i = 0; i < 20; i++) { h.forward(30 * 60000); await h.refresh(); }
+  assert.equal(h.alerts.length, 2);
+  h.line.limit = null; await h.refresh();
+  assert.equal(h.view().level, 0);
+});
+
+test("同時に50件失敗しても知らせは1回、通数の確認は1組", async () => {
+  const h = harness(at("2026-12-26T16:26:00"));
+  h.line.used = 5000; h.line.push = [429, MONTHLY];
+  await Promise.all(Array.from({ length: 50 }, () => h.push()));
+  assert.equal(h.alerts.length, 1);
+  assert.equal(h.calls.filter((u) => !u.endsWith("/push")).length, 2);
 });
 
 test("短時間の送りすぎは上限扱いにせず、通信できない時も落ちない", async () => {

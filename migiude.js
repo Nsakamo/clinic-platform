@@ -25,7 +25,7 @@ const { explicitEditMismatch, normalizeDraftEditHistory, isDraftChatConsultation
 const { parseDraftChatOutput, buildDraftChatEnvelope, isStyleOnlyInstruction, decisionTermsPreserved, styleEditPreservesContent, requestsWeakened, sentenceCount, borrowsFromSamples, safeText: safeDraftChatText, maskStyleSample } = require("./lib/draft-chat-output");
 const { REPLY_DECISION, isCancellationInquiry, isIllnessInquiry, replyRuleQuery, replyMessageText, needsCancellationPolicyReview, inboundMessageTimes } = require("./lib/reply-decision");
 const { deliverPartnerEvent } = require("./lib/partner-delivery");
-const { LINE_MONTHLY_LIMIT, lineSendErrorCode, lineSendErrorText, jstMonthInfo, parseLineQuota, lineQuotaLevel, nextQuotaNotice, lineQuotaMessage } = require("./lib/line-quota");
+const { LINE_MONTHLY_LIMIT, LEVEL, lineSendErrorCode, lineSendErrorText, jstMonthInfo, parseLineQuota, lineQuotaLevel, nextQuotaNotice, lineQuotaMessage } = require("./lib/line-quota");
 const { ANSWER_FIRST_POLICY, bookingFactsBlock, learningUsesRetiredTerms, normalizeBookingPageUrl, normalizeRetiredTerms, retiredTermsExcludingUrl, textMentionsRetiredTerm } = require("./lib/booking-facts");
 const { normalizeTemplates, saveTemplate, deleteTemplate, moveTemplate } = require("./lib/reply-templates");
 const { ATTACHMENT_UNSEEN_POLICY, inboundFileHeaders, parseRange, selectMailAttachments, skippedLabel } = require("./lib/mail-attachments");
@@ -3414,9 +3414,10 @@ function noteLineMonthlyLimit(t, account) {
 }
 function noteLineSendResumed(t, account) {
   const state = lineQuotaState(t, account);
-  if (!state.blockedAt) return;
-  state.blockedAt = 0; state.blockedLimit = null;
-  announceLineQuota(t, account, true).catch(() => {});
+  if (!state.blockedAt && lineQuotaLevel(lineQuotaView(state, Date.now()), Date.now()) !== LEVEL.REACHED) return;
+  // 送れたのに「送れません」を残さない。上限を上げた直後は手元の通数が古いので、捨てて取り直す。
+  state.blockedAt = 0; state.blockedLimit = null; state.fetchedAt = 0;
+  (Date.now() - state.checkedAt > 60 * 1000 ? refreshLineQuota(t, account, true) : announceLineQuota(t, account, true)).catch(() => {});
 }
 // 判定・表示に使う値。月が替わった直後や取得に失敗している間に、先月の通数を今月の分として使わない。
 function lineQuotaView(state, now) {
@@ -3436,26 +3437,27 @@ async function announceLineQuota(t, account, resumed) {
   }
   try { await saveTenantConfig(t); } catch (_) {}
 }
-async function refreshLineQuota(t, account) {
+async function refreshLineQuota(t, account, resumed) {
   const state = lineQuotaState(t, account);
   if (state.refreshing) return state.refreshing;
   state.refreshing = (async () => {
     const get = async (path) => {
       const r = await fetch("https://api.line.me/v2/bot/message/" + path, { headers: { "Authorization": "Bearer " + account.token }, signal: AbortSignal.timeout(8000) });
-      if (!r.ok) throw new Error("LINE_" + r.status);
+      if (!r.ok) { const e = new Error("rejected"); e.quotaCode = "LINE_" + r.status; throw e; }
       return r.json();
     };
     state.checkedAt = Date.now();
     try {
       const parsed = parseLineQuota(...await Promise.all([get("quota"), get("quota/consumption")]));
-      if (!parsed) throw new Error("unexpected_response");
+      if (!parsed) { const e = new Error("unexpected"); e.quotaCode = "unexpected_response"; throw e; }
+      if (state.blockedAt && parsed.limit == null && state.blockedLimit != null) state.blockedAt = 0; // 上限なしに変わった
       if (state.blockedAt && state.blockedLimit == null) state.blockedLimit = parsed.limit;
       state.limit = parsed.limit; state.used = parsed.used; state.fetchedAt = Date.now(); state.error = "";
     } catch (e) {
-      state.error = String(e && e.message || e).slice(0, 60);
+      state.error = e && e.quotaCode || (e && e.name === "TimeoutError" ? "timeout" : "network"); // 例外文にはトークンが入りうるので出さない
       console.error("line quota check failed:", t.slug, state.error);
     }
-    await announceLineQuota(t, account);
+    await announceLineQuota(t, account, resumed);
   })().finally(() => { state.refreshing = null; });
   return state.refreshing;
 }
