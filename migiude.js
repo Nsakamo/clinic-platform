@@ -25,6 +25,7 @@ const { explicitEditMismatch, normalizeDraftEditHistory, isDraftChatConsultation
 const { parseDraftChatOutput, buildDraftChatEnvelope, isStyleOnlyInstruction, decisionTermsPreserved, styleEditPreservesContent, requestsWeakened, sentenceCount, borrowsFromSamples, safeText: safeDraftChatText, maskStyleSample } = require("./lib/draft-chat-output");
 const { REPLY_DECISION, isCancellationInquiry, isIllnessInquiry, replyRuleQuery, replyMessageText, needsCancellationPolicyReview, inboundMessageTimes } = require("./lib/reply-decision");
 const { deliverPartnerEvent } = require("./lib/partner-delivery");
+const { LINE_MONTHLY_LIMIT, lineSendErrorCode, lineSendErrorText, jstMonthInfo, parseLineQuota, lineQuotaLevel, nextQuotaNotice, lineQuotaMessage } = require("./lib/line-quota");
 const { ANSWER_FIRST_POLICY, bookingFactsBlock, learningUsesRetiredTerms, normalizeBookingPageUrl, normalizeRetiredTerms, retiredTermsExcludingUrl, textMentionsRetiredTerm } = require("./lib/booking-facts");
 const { normalizeTemplates, saveTemplate, deleteTemplate, moveTemplate } = require("./lib/reply-templates");
 const { ATTACHMENT_UNSEEN_POLICY, inboundFileHeaders, parseRange, selectMailAttachments, skippedLabel } = require("./lib/mail-attachments");
@@ -3220,7 +3221,7 @@ app.post("/webhook/staff-line", async (req, res) => {
         const editInstruction = String(found.approval.editInstruction || "").trim();
         const question = recentCustomerQuestion(found.c);
         const sent = await deliverText(t, found.c, outgoing);
-        if (!sent.sent) { found.approval.status = "pending"; dbSave(t, found.c); await staffLineReply(t, ev.replyToken, [staffLineText("⚠️ 送信に失敗しました。患者様には送られていません。右腕くんで送信設定を確認してください。")]); continue; }
+        if (!sent.sent) { found.approval.status = "pending"; dbSave(t, found.c); await staffLineReply(t, ev.replyToken, [staffLineText("⚠️ 送信に失敗しました。" + (found.c.channel === "line" && lineSendErrorText(sent.sendErr) || "患者様には送られていません。右腕くんで送信設定を確認してください。"))]); continue; }
         await finishLearningUsageTrace(t, found.c, outgoing, "staff_line");
         found.c.msgs.push({ from: "us", text: outgoing, auto: false, approvedVia: "staff_line", approvedBy: userId, approvedByName: staff.name, learningRefs: found.c.learningRefs || [], time: nowt(), sentAt: Date.now() });
         found.c.draft = ""; found.c.draft0 = ""; found.c.learningRefs = []; found.c.bookingSuggestion = null; found.c.status = "done"; found.c.flag = false; found.c.lastAuto = false; found.c.time = nowt(); found.c.ts = Date.now(); found.c.last = lastText(found.c); found.approval.status = "sent"; dbSave(t, found.c); statBump(t, "staff");
@@ -3378,6 +3379,101 @@ app.get("/api/conversation-updates", guard, (req, res) => {
   });
 });
 
+// ===== 患者向けLINEの送信（共通）と、今月の送信通数の見張り =====
+// 送信はすべてここを通す。LINEが断った理由（特に月の通数の上限）を取り違えず、上限なら全員へ知らせる。
+async function pushPatientLine(t, account, to, messages) {
+  let resp;
+  try {
+    resp = await fetch("https://api.line.me/v2/bot/message/push", { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + account.token }, body: JSON.stringify({ to, messages }) });
+  } catch (e) { return { sent: false, status: 0, sendErr: String(e && e.message || e).slice(0, 80) }; }
+  if (resp.ok) { noteLineSendResumed(t, account); return { sent: true, status: resp.status, sendErr: null }; }
+  let body = "";
+  if (resp.status === 429) { try { body = await resp.text(); } catch (_) {} }
+  const sendErr = lineSendErrorCode(resp.status, body);
+  console.error("patient line push rejected:", t.slug, sendErr); // 宛先・本文・応答本文は出さない
+  if (sendErr === LINE_MONTHLY_LIMIT) noteLineMonthlyLimit(t, account);
+  return { sent: false, status: resp.status, sendErr };
+}
+function lineQuotaStates(t) { if (!t._lineQuota) t._lineQuota = {}; return t._lineQuota; }
+function lineQuotaState(t, account) {
+  const states = lineQuotaStates(t), key = lineAccountQueueKey(account);
+  return states[key] || (states[key] = { limit: null, used: null, checkedAt: 0, blockedAt: 0, blockedLimit: null, error: "" });
+}
+// 上限で断られた印。月が替わった・上限が上がった・1通でも送れた、のどれかで消える。
+function lineQuotaBlocked(state, now) {
+  if (!state.blockedAt) return false;
+  if (jstMonthInfo(state.blockedAt).month !== jstMonthInfo(now).month) return false;
+  return !(state.limit != null && state.blockedLimit != null && state.limit > state.blockedLimit);
+}
+function noteLineMonthlyLimit(t, account) {
+  const state = lineQuotaState(t, account), now = Date.now();
+  if (!lineQuotaBlocked(state, now)) state.blockedLimit = state.limit;
+  state.blockedAt = now;
+  // 通数を取り直してから知らせる。自動送信が続けて失敗しても、問い合わせは5分に1回まで。
+  (now - state.checkedAt > 5 * 60 * 1000 ? refreshLineQuota(t, account) : announceLineQuota(t, account)).catch(() => {});
+}
+function noteLineSendResumed(t, account) {
+  const state = lineQuotaState(t, account);
+  if (!state.blockedAt) return;
+  state.blockedAt = 0; state.blockedLimit = null;
+  announceLineQuota(t, account, true).catch(() => {});
+}
+// 判定・表示に使う値。月が替わった直後や取得に失敗している間に、先月の通数を今月の分として使わない。
+function lineQuotaView(state, now) {
+  const fresh = !!state.fetchedAt && jstMonthInfo(state.fetchedAt).month === jstMonthInfo(now).month;
+  return { limit: fresh ? state.limit : null, used: fresh ? state.used : null, blocked: lineQuotaBlocked(state, now), fetchedAt: fresh ? state.fetchedAt : 0 };
+}
+async function announceLineQuota(t, account, resumed) {
+  const now = Date.now(), state = lineQuotaState(t, account), key = lineAccountQueueKey(account);
+  const view = Object.assign(lineQuotaView(state, now), { resumed: !!resumed });
+  if (!t.config.lineQuotaNotices || typeof t.config.lineQuotaNotices !== "object") t.config.lineQuotaNotices = {};
+  const notices = t.config.lineQuotaNotices, prev = notices[key] || null;
+  const next = nextQuotaNotice(prev, view, now);
+  if (JSON.stringify(prev) === JSON.stringify(next.record)) return;
+  notices[key] = next.record; // 通知より先に記録し、同時に来ても2回知らせない
+  if (next.notify) {
+    try { await alertAdd(t, "システム", lineQuotaMessage(view, now, lineAccounts(t).length > 1 ? account.name : ""), ""); } catch (_) {}
+  }
+  try { await saveTenantConfig(t); } catch (_) {}
+}
+async function refreshLineQuota(t, account) {
+  const state = lineQuotaState(t, account);
+  if (state.refreshing) return state.refreshing;
+  state.refreshing = (async () => {
+    const get = async (path) => {
+      const r = await fetch("https://api.line.me/v2/bot/message/" + path, { headers: { "Authorization": "Bearer " + account.token }, signal: AbortSignal.timeout(8000) });
+      if (!r.ok) throw new Error("LINE_" + r.status);
+      return r.json();
+    };
+    state.checkedAt = Date.now();
+    try {
+      const parsed = parseLineQuota(...await Promise.all([get("quota"), get("quota/consumption")]));
+      if (!parsed) throw new Error("unexpected_response");
+      if (state.blockedAt && state.blockedLimit == null) state.blockedLimit = parsed.limit;
+      state.limit = parsed.limit; state.used = parsed.used; state.fetchedAt = Date.now(); state.error = "";
+    } catch (e) {
+      state.error = String(e && e.message || e).slice(0, 60);
+      console.error("line quota check failed:", t.slug, state.error);
+    }
+    await announceLineQuota(t, account);
+  })().finally(() => { state.refreshing = null; });
+  return state.refreshing;
+}
+async function refreshAllLineQuotas() {
+  for (const t of Object.values(TEN)) {
+    if (t.config.suspended) continue;
+    for (const account of lineAccounts(t)) { try { await refreshLineQuota(t, account); } catch (_) {} }
+  }
+}
+app.get("/api/line-quota", guard, (req, res) => {
+  const t = req.tenant, now = Date.now(), accounts = lineAccounts(t);
+  res.json({ ok: true, accounts: accounts.map((account) => {
+    const state = lineQuotaState(t, account);
+    const view = lineQuotaView(state, now);
+    return { name: account.name, limit: view.limit, used: view.used, fetchedAt: view.fetchedAt, level: lineQuotaLevel(view, now), message: lineQuotaMessage(view, now, accounts.length > 1 ? account.name : "") };
+  }) });
+});
+
 async function deliverText(t, c, text) {
   let sent = false, sendErr = null;
   const to = c.userId || (c.id.split(":")[1] || "");
@@ -3387,10 +3483,7 @@ async function deliverText(t, c, text) {
     const key = c.acct && c.acct.type === "line" ? c.acct.key : null;
     const a = (key ? accts.find(x => (x.botId || "main") === key || (key === "main" && x.main)) : null) || accts[0];
     if (a && to) {
-      try {
-        const resp = await fetch("https://api.line.me/v2/bot/message/push", { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + a.token }, body: JSON.stringify({ to, messages: [{ type: "text", text }] }) });
-        sent = resp.ok; if (!resp.ok) sendErr = "LINE_" + resp.status;
-      } catch (e) { sendErr = String(e.message || e).slice(0, 80); }
+      ({ sent, sendErr } = await pushPatientLine(t, a, to, [{ type: "text", text }]));
     } else { sendErr = "no_send_config"; }
   } else if (c.channel === "mail") {
     const accts = mailAccounts(t);
@@ -3447,10 +3540,7 @@ async function deliverMessageBundle(t, c, text, files, baseUrl) {
         if (/^image\/(jpeg|png)$/i.test(file.mime)) messages.push({ type: "image", originalContentUrl: url, previewImageUrl: url });
         else messages.push({ type: "text", text: "資料をお送りいたします。\n📄 " + file.name + "\n" + url });
       });
-      try {
-        const response = await fetch("https://api.line.me/v2/bot/message/push", { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + account.token }, body: JSON.stringify({ to, messages }) });
-        sent = response.ok; if (!response.ok) sendErr = "LINE_" + response.status;
-      } catch (e) { sendErr = String(e.message || e).slice(0, 80); }
+      ({ sent, sendErr } = await pushPatientLine(t, account, to, messages));
     } else { sendErr = "no_send_config"; }
   } else if (c.channel === "mail") {
     const accts = mailAccounts(t);
@@ -3528,7 +3618,7 @@ app.post("/api/send", guard, async (req, res) => {
       }
     }
   }
-  res.json({ ok: true, sent, sendErr, learningJob: learningJob && learningJob.job });
+  res.json({ ok: true, sent, sendErr, sendErrText: sent ? "" : lineSendErrorText(sendErr), learningJob: learningJob && learningJob.job });
 });
 
 function scheduledMessages(t) {
@@ -3539,7 +3629,7 @@ function publicScheduledMessage(item) {
   return {
     id: String(item.id || ""), conversationId: String(item.conversationId || ""), text: String(item.text || ""),
     sendAt: Number(item.sendAt || 0), status: String(item.status || "scheduled"), createdAt: Number(item.createdAt || 0),
-    completedAt: Number(item.completedAt || 0), lastError: String(item.lastError || ""),
+    completedAt: Number(item.completedAt || 0), lastError: String(item.lastError || ""), lastErrorText: lineSendErrorText(item.lastError),
     attachments: (Array.isArray(item.attachments) ? item.attachments : []).map(file => ({ id: String(file.id || ""), name: String(file.name || "ファイル"), mime: String(file.mime || "application/octet-stream") }))
   };
 }
@@ -5262,7 +5352,7 @@ async function scheduledMessageFailure(t, item, error) {
   try { await saveTenantConfig(t); } catch (_) {}
   if (!item.errorNotifiedAt) {
     item.errorNotifiedAt = Date.now();
-    try { await alertAdd(t, "システム", "予約メッセージを送信できませんでした。受信トレイで再送または取消を確認してください。", ""); } catch (_) {}
+    try { await alertAdd(t, "システム", "予約メッセージを送信できませんでした。" + (item.lastError === LINE_MONTHLY_LIMIT ? "LINEの今月の送信数が上限に達しています。" : "") + "受信トレイで再送または取消を確認してください。", ""); } catch (_) {}
     try { await saveTenantConfig(t); } catch (_) {}
   }
 }
@@ -5339,11 +5429,8 @@ app.post("/api/send-file", guard, async (req, res) => {
   let sent = false, sendErr = null;
   const to = c.userId || (c.id.split(":")[1] || "");
   if (c.channel === "line" && C.lineToken(t) && to) {
-    try {
-      const msg = isImg ? { type: "image", originalContentUrl: url, previewImageUrl: url } : { type: "text", text: "資料をお送りいたします。下記よりご覧ください。\n📄 " + f.name + "\n" + url };
-      const resp = await fetch("https://api.line.me/v2/bot/message/push", { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + C.lineToken(t) }, body: JSON.stringify({ to, messages: [msg] }) });
-      sent = resp.ok; if (!resp.ok) sendErr = "LINE_" + resp.status;
-    } catch (e) { sendErr = String(e.message || e).slice(0, 80); }
+    const msg = isImg ? { type: "image", originalContentUrl: url, previewImageUrl: url } : { type: "text", text: "資料をお送りいたします。下記よりご覧ください。\n📄 " + f.name + "\n" + url };
+    ({ sent, sendErr } = await pushPatientLine(t, lineAccounts(t)[0], to, [msg]));
   } else if (c.channel === "mail" && C.smtpUser(t) && C.smtpPass(t) && to) {
     try {
       const nodemailer = require("nodemailer");
@@ -5358,7 +5445,7 @@ app.post("/api/send-file", guard, async (req, res) => {
     c.msgs.push(isImg ? { from: "us", media: "image", url: url, time: nowt(), sentAt } : { from: "us", media: "file", url: url, fileName: f.name, time: nowt(), sentAt });
     c.time = nowt(); c.ts = Date.now(); c.last = (isImg ? "［画像］" : "［ファイル］" + f.name); dbSave(t, c);
   }
-  res.json({ ok: true, sent, sendErr });
+  res.json({ ok: true, sent, sendErr, sendErrText: sent ? "" : lineSendErrorText(sendErr) });
 });
 
 // ---- site alerts (現場ボード) ----
@@ -5882,12 +5969,9 @@ app.post("/api/partner/send-line", pGuard, async (req,res)=>{
   const accts = lineAccounts(t);
   const a = (acctKey ? accts.find(x => (x.botId||"main") === acctKey) : null) || accts[0];
   if(!a || !a.token) return res.json({ ok:false, error:"no_line_config" });
-  try{
-    const resp = await fetch("https://api.line.me/v2/bot/message/push", { method:"POST",
-      headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + a.token },
-      body: JSON.stringify({ to: uid, messages:[{ type:"text", text }] }) });
-    if(!resp.ok) return res.json({ ok:false, error:"line_" + resp.status });
-  }catch(e){ return res.json({ ok:false, error:String(e.message||e).slice(0,80) }); }
+  const pushed = await pushPatientLine(t, a, uid, [{ type:"text", text }]);
+  // うけつけるんとの契約（docs/19）は変えない: LINEが断った時は従来どおり line_<HTTP番号> を返す
+  if(!pushed.sent) return res.json({ ok:false, error: pushed.status ? "line_" + pushed.status : pushed.sendErr });
   // 会話履歴にも必ず残す。患者からの受信がまだ無い初回送信でも、LINE userIdをキーに会話を作る。
   // LINE送信後のため、履歴保存失敗を理由に再送して二重送信しない。失敗は応答とログで検知可能にする。
   let historySaved = false;
@@ -6100,6 +6184,7 @@ app.use((err, req, res, next) => {
   setInterval(() => { processLineWebhookQueue().catch(() => {}); }, 5000); setTimeout(() => { processLineWebhookQueue().catch(() => {}); }, 1000);
   setInterval(() => { if (pool) pool.query("DELETE FROM line_webhook_events WHERE (status='done' AND updated_at<$1) OR (status='dead' AND updated_at<$2)", [Date.now() - 30 * 86400000, Date.now() - 90 * 86400000]).catch(() => {}); }, 6 * 60 * 60 * 1000);
   setInterval(() => { processAllScheduledMessages().catch(() => {}); }, 15000); setTimeout(() => { processAllScheduledMessages().catch(() => {}); }, 3000);
+  setInterval(() => { refreshAllLineQuotas().catch(() => {}); }, 30 * 60 * 1000); setTimeout(() => { refreshAllLineQuotas().catch(() => {}); }, 10000);
   setInterval(processAllLearningJobs, 15000); setTimeout(processAllLearningJobs, 1000);
   setTimeout(() => { Object.values(TEN).forEach(t => ensureLineBotId(t).catch(() => {})); }, 3000);
   const server = app.listen(PORT, () => console.log("clinic-inbox platform listening on " + PORT));
@@ -6634,6 +6719,7 @@ const PAGE = `<!DOCTYPE html>
   <div id="list">
     <div id="listHead"><span>📥 受信トレイ</span><span id="listHeadMeta"><button type="button" id="learningPendingBadge" onclick="openLearningPending()"></button><span class="badge" id="cnt"></span></span></div>
     <div id="statsBar" style="display:none;padding:6px 12px;font-size:11px;color:#6b7280;background:#f8fafc;border-bottom:1px solid var(--line);line-height:1.7;"></div>
+    <div id="lineQuotaBar" role="status" style="display:none;padding:8px 12px;font-size:12px;line-height:1.6;color:#7f1d1d;background:#fef2f2;border-bottom:1px solid #fecaca;"></div>
     <div id="tools">
       <button class="tbtn migi" onclick="openAsst(null)">💪 右腕くん</button>
       <button class="tbtn" onclick="window.open('/board','_blank')">🏥 現場ボード</button>
@@ -6790,6 +6876,7 @@ const PAGE = `<!DOCTYPE html>
   </div>
   <div class="settingsSection">
     <div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;" onclick="document.getElementById('connBox').style.display=document.getElementById('connBox').style.display==='none'?'block':'none'"><span style="font-size:13px;font-weight:600;">🔗 連携設定（LINE・メール）</span><span id="connStat" style="font-size:11px;color:#16a34a;"></span></div>
+    <div id="lineQuotaInfo" style="display:none;font-size:11px;color:#6b7280;margin-top:4px;"></div>
     <div id="connBox" style="display:none;margin-top:8px;">
       <div style="font-size:12px;font-weight:600;margin:6px 0 2px;">LINE連携</div>
       <input id="cLineSecret" type="password" placeholder="チャネルシークレット（変更時のみ入力）" style="width:100%;box-sizing:border-box;padding:8px;border:1px solid #d1d5db;border-radius:8px;font-size:12px;margin-bottom:4px;">
@@ -7763,7 +7850,7 @@ async function dismissBookingSuggestion(btn){
 }
 async function confirmUnexecutedBooking(scheduled){const r=DATA.find(x=>x.id===current);if(!bookingSuggestionPending(r))return true;const b=r.bookingSuggestion;return await uiConfirm("右腕くんが提案した予約の"+(b.type==="cancel"?"キャンセル":"日時変更")+"をまだ実行していません。\\n"+(scheduled?"予約送信を設定しても予約は変更されません。":"返信を送ると、この提案カードは消えます（予約は変更されません）。")+"\\n"+(scheduled?"このまま予約送信を設定しますか？":"このまま返信だけ送りますか？"));}
 async function sendMsg(){if(!window.__sendBusy&&!(await confirmUnexecutedBooking()))return;
-if(window.__sendBusy||window.__composerUploadBusy)return;const id=current,draft=document.getElementById("draft"),text=String(draft&&draft.value||"").trim(),files=pendingAttachments(id);if(!text&&!files.length)return;window.__sendBusy=true;const button=document.querySelector("#cbtns .send");if(button){button.disabled=true;button.textContent="患者へ送信中…";}try{const learning=draftLearningPayload(id,text),response=await api("/api/send",{id,text,fileIds:files.map(file=>file.id),instr:learning.instr,learningText:learning.learningText,learningChat:learning.learningChat});let json={};try{json=await response.json();}catch(e){}if(json.sent){if(draft)draft.value="";pendingAttachmentsByConversation[id]=[];renderPendingAttachments();const conversation=DATA.find(x=>x.id===id);if(conversation)conversation.draft="";showLearnResult(json.learningJob?"送信しました。確認済みの返信を学習中です":"送信しました");await load();pollLearningJobs();}else{const message={mail_send_pending:"メール送信は準備中です",LINE_400:"LINE送信失敗：相手がお友だち未登録か、無効なIDの可能性",no_send_config:"送信設定が未完了です",unsupported_file:"添付できないファイル形式です",no_file:"添付ファイルを確認できませんでした",too_many_files:"添付は4件までです",public_url_missing:"添付ファイルの公開URL設定が未完了です",already_processing:"同じ会話へ送信処理中です。少し待ってもう一度お試しください"}[json.sendErr]||("送信失敗: "+(json.sendErr||json.error||"不明"));uiAlert(message+"\\n（本文と添付は消えていません）");}}finally{window.__sendBusy=false;const next=document.querySelector("#cbtns .send");if(next){next.disabled=false;next.textContent="患者へ送信";}}}
+if(window.__sendBusy||window.__composerUploadBusy)return;const id=current,draft=document.getElementById("draft"),text=String(draft&&draft.value||"").trim(),files=pendingAttachments(id);if(!text&&!files.length)return;window.__sendBusy=true;const button=document.querySelector("#cbtns .send");if(button){button.disabled=true;button.textContent="患者へ送信中…";}try{const learning=draftLearningPayload(id,text),response=await api("/api/send",{id,text,fileIds:files.map(file=>file.id),instr:learning.instr,learningText:learning.learningText,learningChat:learning.learningChat});let json={};try{json=await response.json();}catch(e){}if(json.sent){if(draft)draft.value="";pendingAttachmentsByConversation[id]=[];renderPendingAttachments();const conversation=DATA.find(x=>x.id===id);if(conversation)conversation.draft="";showLearnResult(json.learningJob?"送信しました。確認済みの返信を学習中です":"送信しました");await load();pollLearningJobs();}else{if(json.sendErr==="LINE_MONTHLY_LIMIT")loadLineQuota();const message=json.sendErrText||{mail_send_pending:"メール送信は準備中です",LINE_400:"LINE送信失敗：相手がお友だち未登録か、無効なIDの可能性",no_send_config:"送信設定が未完了です",unsupported_file:"添付できないファイル形式です",no_file:"添付ファイルを確認できませんでした",too_many_files:"添付は4件までです",public_url_missing:"添付ファイルの公開URL設定が未完了です",already_processing:"同じ会話へ送信処理中です。少し待ってもう一度お試しください"}[json.sendErr]||("送信失敗: "+(json.sendErr||json.error||"不明"));uiAlert(message+"\\n（本文と添付は消えていません）");}}finally{window.__sendBusy=false;const next=document.querySelector("#cbtns .send");if(next){next.disabled=false;next.textContent="患者へ送信";}}}
 let scheduledMessageDraft=null;
 function localDateTimeValue(date){const pad=n=>String(n).padStart(2,"0");return date.getFullYear()+"-"+pad(date.getMonth()+1)+"-"+pad(date.getDate())+"T"+pad(date.getHours())+":"+pad(date.getMinutes());}
 async function openScheduledMessage(){if(!(await confirmUnexecutedBooking(true)))return;
@@ -7790,7 +7877,7 @@ async function saveScheduledMessage(){
 function scheduledErrorText(code){return({LINE_400:"LINEで送信できませんでした",LINE_401:"LINE接続設定を確認してください",mail_send_pending:"メール送信設定を確認してください",no_send_config:"送信設定が未完了です",no_file:"添付ファイルを確認できませんでした",unsupported_file:"添付できないファイル形式です",public_url_missing:"添付ファイルの公開URL設定が未完了です",delivery_status_unknown:"送信中にサーバーが再起動しました。患者側の履歴を確認してから再送してください"})[code]||"送信できませんでした";}
 function renderScheduledMessages(conversation){
   const box=document.getElementById("scheduledList");if(!box)return;const rows=Array.isArray(conversation&&conversation.scheduledMessages)?conversation.scheduledMessages:[];
-  box.innerHTML=rows.map(item=>{const failed=item.status==="failed",sending=item.status==="sending",label=failed?"⚠ 予約送信エラー":(sending?"⏳ 送信処理中":"🕒 "+new Date(item.sendAt).toLocaleString("ja-JP",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})+"に送信予定"),files=Array.isArray(item.attachments)?item.attachments:[],summary=String(item.text||"").replaceAll("\\n"," ").replaceAll("\\r"," ").replaceAll("\\t"," ").slice(0,100)||(files.length?"添付ファイル "+files.length+"件":"");return '<div class="scheduledMessage'+(failed?' failed':'')+'"><div class="scheduledMessageTop"><span>'+esc(label)+'</span><span>'+(files.length?'📎'+files.length:'')+'</span></div><div class="scheduledMessageText">'+esc(summary)+'</div>'+(failed?'<div style="margin-top:3px;">'+esc(scheduledErrorText(item.lastError))+'</div>':'')+(!sending?'<div class="scheduledMessageActions">'+(failed?'<button type="button" onclick="retryScheduledMessage(&quot;'+esc(item.id)+'&quot;,this)">今すぐ再送</button>':'')+'<button type="button" onclick="cancelScheduledMessage(&quot;'+esc(item.id)+'&quot;,this)">予約を取り消す</button></div>':'')+'</div>';}).join("");
+  box.innerHTML=rows.map(item=>{const failed=item.status==="failed",sending=item.status==="sending",label=failed?"⚠ 予約送信エラー":(sending?"⏳ 送信処理中":"🕒 "+new Date(item.sendAt).toLocaleString("ja-JP",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})+"に送信予定"),files=Array.isArray(item.attachments)?item.attachments:[],summary=String(item.text||"").replaceAll("\\n"," ").replaceAll("\\r"," ").replaceAll("\\t"," ").slice(0,100)||(files.length?"添付ファイル "+files.length+"件":"");return '<div class="scheduledMessage'+(failed?' failed':'')+'"><div class="scheduledMessageTop"><span>'+esc(label)+'</span><span>'+(files.length?'📎'+files.length:'')+'</span></div><div class="scheduledMessageText">'+esc(summary)+'</div>'+(failed?'<div style="margin-top:3px;">'+esc(item.lastErrorText||scheduledErrorText(item.lastError))+'</div>':'')+(!sending?'<div class="scheduledMessageActions">'+(failed?'<button type="button" onclick="retryScheduledMessage(&quot;'+esc(item.id)+'&quot;,this)">今すぐ再送</button>':'')+'<button type="button" onclick="cancelScheduledMessage(&quot;'+esc(item.id)+'&quot;,this)">予約を取り消す</button></div>':'')+'</div>';}).join("");
   box.style.display=rows.length?"flex":"none";
 }
 async function cancelScheduledMessage(scheduleId,button){if(!await uiConfirm("この送信予約を取り消しますか？"))return;await withBusy("scheduled-cancel-"+scheduleId,button,"取消中…",async()=>{try{const response=await api("/api/scheduled-message-cancel",{scheduleId}),json=await response.json();if(!response.ok||!json.ok)throw new Error(json.error||"cancel");await load();}catch(e){uiAlert(e.message==="sending"?"現在送信処理中のため取り消せません":"送信予約を取り消せませんでした");}});}
@@ -8343,6 +8430,12 @@ async function refreshModelAlert(){
 }
 // 自動化ダッシュボード帯（直近7日の自動対応状況）。起動時＋5分ごとに更新。
 async function loadStats(){try{const r=await fetch("/api/stats");const j=await r.json();if(!j||!j.ok)return;const w=j.week||{};const el=document.getElementById("statsBar");if(!el)return;const rate=(w.autoRate==null)?"—":(w.autoRate+"%");el.innerHTML="📊 直近7日：問い合わせ <b>"+(w.in||0)+"</b> 件 ・ AI自動返信率 <b>"+rate+"</b>（"+(w.auto||0)+"件）・ スタッフ返信 <b>"+(w.staff||0)+"</b> 件 ・ 学習ルール <b>+"+(w.rules||0)+"</b> 件";el.style.display="block";}catch(e){}}
+// LINEの今月の送信通数。上限が近い・達した時だけ一覧の上に帯を出し、通数は連携設定に出す。
+async function loadLineQuota(){try{const r=await fetch("/api/line-quota");const j=await r.json();if(!j||!j.ok)return;const rows=j.accounts||[],warn=rows.filter(a=>a.level>0&&a.message),bar=document.getElementById("lineQuotaBar"),info=document.getElementById("lineQuotaInfo");
+  if(bar){bar.textContent=warn.map(a=>"⚠ "+a.message).join(" ");bar.style.display=warn.length?"block":"none";}
+  if(info){info.textContent=rows.filter(a=>a.used!=null).map(a=>"LINEの今月の送信数"+(rows.length>1?"（"+a.name+"）":"")+"：約"+Number(a.used).toLocaleString("ja-JP")+(a.limit!=null?"／"+Number(a.limit).toLocaleString("ja-JP"):"")+"通").join(" ・ ");info.style.display=info.textContent?"block":"none";}
+}catch(e){}}
+loadLineQuota(); setInterval(loadLineQuota, 300000);
 load(); setInterval(load, 6000); pollLearningJobs(); setInterval(pollLearningJobs, 2500); refreshLearningBadge(); setInterval(refreshLearningBadge,15000); refreshModelAlert(); loadStats(); setInterval(loadStats, 300000);
 </script>
 </body>
